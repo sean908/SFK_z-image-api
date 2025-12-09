@@ -48,32 +48,26 @@ function extractPrompt(body) {
   return null;
 }
 
-// 对外调用方鉴权（使用 GATEWAY_API_KEY）
-function authorize(request, env) {
+// 提取 Authorization 头中的 SD API Key
+function extractApiKey(request) {
   const auth = request.headers.get('Authorization') || '';
   const prefix = 'Bearer ';
 
   if (!auth.startsWith(prefix)) {
-    return jsonResponse({ error: 'Unauthorized: missing Bearer token' }, 401);
-  }
-
-  const token = auth.slice(prefix.length).trim();
-
-  if (env.GATEWAY_API_KEY && token === env.GATEWAY_API_KEY) {
     return null;
   }
 
-  return jsonResponse({ error: 'Unauthorized: invalid API key' }, 401);
+  return auth.slice(prefix.length).trim();
 }
 
-// /v1/models 返回 Z-Image 模型
+// /v1/models 返回 EXACG 模型
 function modelsResponse() {
   const now = Math.floor(Date.now() / 1000);
   return jsonResponse({
     object: 'list',
     data: [
       {
-        id: 'Z-Image',
+        id: 'EXACG',
         object: 'model',
         created: now,
         owned_by: 'sd-exacg-gateway',
@@ -191,15 +185,15 @@ Output:
 }
 
 // 调用 LLM 增强 prompt
-async function enhancePromptWithLLM(prompt, userHasRatio, userSpecifiedRatio, env) {
-  const apiKey = env.ENHANCE_OPENAI_API_KEY;
-  const baseURL = env.ENHANCE_OPENAI_BASE_URL || 'https://api.openai.com/v1';
-  const model = env.ENHANCE_OPENAI_MODEL || 'gpt-4o-mini';
+async function enhancePromptWithLLM(prompt, userHasRatio, userSpecifiedRatio, enhanceConfig) {
+  const apiKey = enhanceConfig?.enhance_api_key;
+  const baseURL = enhanceConfig?.enhance_base_url || 'https://api.openai.com/v1';
+  const model = enhanceConfig?.enhance_model || 'gpt-4o-mini';
 
   if (!apiKey) {
     return {
       success: false,
-      error: 'ENHANCE_OPENAI_API_KEY not configured',
+      error: 'enhance_api_key not provided',
     };
   }
 
@@ -295,7 +289,13 @@ function buildResponseContent(
   return content;
 }
 
-async function handleChatCompletions(request, env) {
+async function handleChatCompletions(request) {
+  // 提取 SD API Key
+  const sdApiKey = extractApiKey(request);
+  if (!sdApiKey) {
+    return jsonResponse({ error: 'Unauthorized: missing Bearer token in Authorization header' }, 401);
+  }
+
   let body;
   try {
     body = await request.json();
@@ -303,12 +303,23 @@ async function handleChatCompletions(request, env) {
     return jsonResponse({ error: 'Invalid JSON body' }, 400);
   }
 
-  const model = body.model || 'Z-Image';
-  if (model !== 'Z-Image') {
+  const model = body.model || 'EXACG';
+  if (model !== 'EXACG') {
     return jsonResponse(
-      { error: `Model not found: ${model}. Use "Z-Image".` },
+      { error: `Model not found: ${model}. Use "EXACG".` },
       404,
     );
+  }
+
+  // 验证 model_index (0-16)
+  const modelIndex = body.model_index;
+  if (modelIndex !== undefined) {
+    if (typeof modelIndex !== 'number' || modelIndex < 0 || modelIndex > 16 || !Number.isInteger(modelIndex)) {
+      return jsonResponse(
+        { error: 'model_index must be an integer between 0 and 16' },
+        400,
+      );
+    }
   }
 
   const rawPrompt = extractPrompt(body);
@@ -332,12 +343,18 @@ async function handleChatCompletions(request, env) {
   let enhancementFailed = false;
 
   // 3. 如果需要增强，调用 LLM
-  if (shouldEnhance) {
+  const enhanceConfig = {
+    enhance_api_key: body.enhance_api_key,
+    enhance_base_url: body.enhance_base_url,
+    enhance_model: body.enhance_model,
+  };
+
+  if (shouldEnhance && enhanceConfig.enhance_api_key) {
     const llmResult = await enhancePromptWithLLM(
       cleanedPrompt,
       userSpecifiedRatio !== null,
       userSpecifiedRatio,
-      env
+      enhanceConfig
     );
 
     if (llmResult.success) {
@@ -390,7 +407,7 @@ async function handleChatCompletions(request, env) {
     height,
     steps: 8,
     cfg,
-    model_index: 5,
+    model_index: modelIndex !== undefined ? modelIndex : 5,
     seed,
     ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
   };
@@ -399,7 +416,7 @@ async function handleChatCompletions(request, env) {
     const sdRes = await fetch('https://sd.exacg.cc/api/v1/generate_image', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${env.SD_API_KEY}`,
+        Authorization: `Bearer ${sdApiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(sdPayload),
@@ -476,15 +493,12 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
-    const authError = authorize(request, env);
-    if (authError) return authError;
-
     if (url.pathname === '/v1/models' && request.method === 'GET') {
       return modelsResponse();
     }
 
     if (url.pathname === '/v1/chat/completions' && request.method === 'POST') {
-      return handleChatCompletions(request, env);
+      return handleChatCompletions(request);
     }
 
     return new Response('Not Found', { status: 404, headers: corsHeaders });
